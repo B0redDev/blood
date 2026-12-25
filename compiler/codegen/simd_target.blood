@@ -50,6 +50,7 @@ priv struct TargetCryptoState {
     priv avx2: bool = true
     priv aes: bool = true
     priv clmul: bool = true
+    priv vaes: bool = true
     priv sha1: bool = true
     priv sha256: bool = true
     priv sha3: FeatureState = .Unset
@@ -420,7 +421,7 @@ priv fn x86_is_known_feature(feat: str) -> bool {
             | "avx" | "f16c" | "fma" | "avx2" | "avx512f" | "avx512bw"
             | "avx512dq" | "avx512cd" | "avx512vl" | "avx512vbmi2"
             | "avx512vnni" | "avx512bitalg"
-            | "aes" | "sha" | "pclmul" | "evex512" => true
+            | "aes" | "sha" | "pclmul" | "vaes" | "vpclmulqdq" | "evex512" => true
         _ => false
     }
 }
@@ -960,6 +961,8 @@ priv fn is_x86_64_target(target: LlvmTarget) -> bool {
 priv struct X86CryptoEval {
     priv simd: X86SimdState
     priv aes: bool = true
+    priv vaes: bool = true
+    priv vpclmulqdq: bool = true
     priv sha1: bool = true
     priv sha256: bool = true
 }
@@ -976,6 +979,8 @@ priv fn x86_apply_crypto_entry(mut st: X86CryptoEval, e: FeatureEntry) {
     }
     match e.feat {
         "aes" => st.aes = on
+        "vaes" => st.vaes = on
+        "vpclmulqdq" => st.vpclmulqdq = on
         "sha" | "sha2" => { st.sha1 = on; st.sha256 = on }
         "sha1" => st.sha1 = on
         "sha256" => st.sha256 = on
@@ -1007,11 +1012,14 @@ priv fn eval_x86_crypto(attrs: TargetCpuAttrs) -> TargetCryptoState {
         parse_cpu_modifiers(attrs.cpu).view_of(),
         parse_attr_features(attrs.features).view_of(),
     )
+    let aes = st.simd.sse2 && st.aes
+    let clmul = st.simd.sse2 && !st.simd.pclmul_off && !st.simd.soft_float
     TargetCryptoState {
         ssse3: st.simd.ssse3,
         avx2: st.simd.avx2,
-        aes: st.simd.sse2 && st.aes,
-        clmul: st.simd.sse2 && !st.simd.pclmul_off && !st.simd.soft_float,
+        aes,
+        clmul,
+        vaes: aes && clmul && st.simd.avx2 && st.vaes && st.vpclmulqdq,
         sha1: st.simd.sse41 && st.sha1,
         sha256: st.simd.sse41 && st.sha256,
     }

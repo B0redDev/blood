@@ -215,6 +215,34 @@ test "AES-128-GCM and AES-256-GCM match NIST SP 800-38D test cases" {
     assert gcmt_case("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888", "feedfacedeadbeeffeedfacedeadbeefabaddad2", "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39", "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b")?
 }
 
+test "AES-GCM seals of 256 bytes to 16 KiB match OpenSSL" {
+    let key: Vec<u8> = gcmt_hex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+    let nonce: Vec<u8> = gcmt_hex("cafebabefacedbaddecaf888")
+    let aad = gcmt_pattern(13, 11)
+    // SHA-256 of ciphertext || tag from OpenSSL 3 for `gcmt_pattern(len, 3)`.
+    for (klen, len, want) in [
+        (16u64, 256u64, "c2e68bb3c95e90bf32ddc3143cbcb66bba994abf32c5969c8e55a8c3ddbb91d6"),
+        (16, 511, "5a5f562d37e69f75f43ab20ee3f71d86e1364d02ea20a79f0f7fd5a7b3a38a2d"),
+        (16, 1024, "9f910f8fcef108ea9a46abe9e8aeceb385884f02d33cb673c3af9bb1f879fe6b"),
+        (16, 16384, "052dc58079e8f0156b0762bb195849c4c841f60695bdb2bf875b815f6896cc2d"),
+        (16, 16401, "bdcd7da3693a7756899cd1c7bef3454fc01aa04a2ffc37adcece28e1ed855ce6"),
+        (32, 256, "50c7e269bcf13201fa29b5cb781f08d2d56c6b85fd40b2f247bbaef31e58ac7e"),
+        (32, 511, "f6e2d70bad3010e8f38477acf10c6daf1312a4335bd825d70e43df046b222ef6"),
+        (32, 1024, "1cd377a8b4acc8de978c554d7777f7540c3077189c23d1b8462c347b0d6cc73b"),
+        (32, 16384, "68de8d86df0e6939ef154e46b22a626f98ec993fe151dc76386be746d0434c17"),
+        (32, 16401, "e337faf6aeacc013b205c2aec7d3c7b1db1671ac17ba7ce5eaac4ccffd88b6f2"),
+    ] {
+        let k = AesGcmKey.new(key.view_of()[0..klen])?
+        let plain = gcmt_pattern(len, 3)
+        let sealed = std.bytes.Bytes.new()
+        k.seal(nonce.view_of(), aad.view_of(), plain.view_of(), mut sealed)?
+        assert std.bytes.eq(sha256(sealed), gcmt_hex(want))
+        let back = std.bytes.Bytes.new()
+        k.open(nonce.view_of(), aad.view_of(), sealed, mut back)?
+        assert std.bytes.eq(back, plain)
+    }
+}
+
 test "AES-GCM rejects tampered tag, ciphertext, AAD, nonce, key, and truncated input" {
     let key: [u8; 16] = [0x10u8; 16]
     let nonce: [u8; 12] = [0x20u8; 12]

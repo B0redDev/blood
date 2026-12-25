@@ -1,0 +1,267 @@
+/// VAES / VPCLMULQDQ bulk paths of the x86-64 AES-CTR and precomputed GHASH helpers in
+/// `aes_gcm.blood`, whose contracts they keep.
+///
+/// - `@__blood_aes_ctr_vaes{256,512}` encrypts 16 counter blocks (256 bytes) per iteration, in eight
+///   YMM or four ZMM registers, for AES-128 and AES-256.
+/// - `@__blood_ghash_pows_vaes{256,512}` folds 16 blocks per reduction with `H^16..H^1` from the
+///   272-byte table.
+/// - `@__blood_aes_ctr_x86_auto` and `@__blood_ghash_pows_x86_auto` probe the CPU only for inputs of
+///   at least 256 bytes, run the widest bulk loop it has, and hand the remainder (and every input
+///   when the probe fails) to the 128-bit helpers.
+///
+/// The bulk loops are separate functions because their target features differ from their callers',
+/// so LLVM ends each with `vzeroupper` and the SSE code after them runs at full speed.
+namespace compiler;
+
+/// Widest vector path the x86-64 AES-GCM emitters may put behind a runtime probe.
+@derive(Copy, Eq)
+priv enum X86VaesTier { Absent, Ymm, Zmm }
+
+/// Only AVX2 builds get a wide path: baseline builds promise legacy SSE encodings.
+priv fn x86_vaes_tier(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs) -> X86VaesTier {
+    if !(isa is SimdIsa.X86Avx2 || isa is SimdIsa.X86Avx512Bw) || !target_crypto_state(target, attrs).vaes {
+        return .Absent
+    }
+    if (x86_cpu_has_mask_allowed(target, attrs, isa) & TARGET_FEATURE_AVX512_V4) != 0 { .Zmm } else { .Ymm }
+}
+
+priv const X86_VAES_FEATURES: str = "+avx2,+aes,+pclmul,+vaes,+vpclmulqdq"
+
+/// `<i32 f(0), i32 f(1), ..>`: a shuffle mask or a constant `i32` vector.
+priv fn i32_vec(n: u64, f: u64 -> u64) -> str {
+    let out: str = "<"
+    for i in 0..n {
+        if i > 0 { out.push(", ") }
+        out.push("i32 ${f(i)}")
+    }
+    out.push(">")
+    out
+}
+
+/// Appends the AES-CTR loop for one key size. The caller passes a nonzero multiple of 256 as `%len`.
+priv fn push_aes_ctr_vaes_loop(mut out: str, lanes: u64, rounds: u64) {
+    let t = "u$rounds"
+    let bits = lanes * 128
+    let regs = 16 / lanes
+    let vty = "<${lanes * 2} x i64>"
+    let wty = "<${lanes * 4} x i32>"
+    let bty = "<${lanes * 16} x i8>"
+    let splat = i32_vec(lanes * 2) { i => i & 1 }
+    let to_be = i32_vec(lanes * 16) { i => if (i & 15) < 12 { i } else { (i & ~15u64) + 27 - (i & 15) } }
+    out.push("${t}_prep:\n")
+    for r in 0..=rounds {
+        out.push("  %${t}_kp_$r = getelementptr inbounds <2 x i64>, ptr %rk, i64 $r\n  %${t}_kx_$r = load <2 x i64>, ptr %${t}_kp_$r, align 1\n")
+        out.push("  %${t}_k_$r = shufflevector <2 x i64> %${t}_kx_$r, <2 x i64> poison, <${lanes * 2} x i32> $splat\n")
+    }
+    out.push("  br label %${t}_loop\n${t}_loop:\n")
+    out.push("  %${t}_off = phi i64 [ 0, %${t}_prep ], [ %${t}_offn, %${t}_loop ]\n  %${t}_ctr = phi $wty [ %c0, %${t}_prep ], [ %${t}_ctrn, %${t}_loop ]\n")
+    for i in 0..regs {
+        let step = i32_vec(lanes * 4) { w => if (w & 3) == 3 { i * lanes } else { 0 } }
+        out.push("  %${t}_c_$i = add $wty %${t}_ctr, $step\n  %${t}_cb_$i = bitcast $wty %${t}_c_$i to $bty\n")
+        out.push("  %${t}_be_$i = shufflevector $bty %${t}_cb_$i, $bty poison, <${lanes * 16} x i32> $to_be\n")
+        out.push("  %${t}_bv_$i = bitcast $bty %${t}_be_$i to $vty\n  %${t}_s_${i}_1 = xor $vty %${t}_bv_$i, %${t}_k_0\n")
+    }
+    for r in 1..rounds {
+        for i in 0..regs {
+            out.push("  %${t}_s_${i}_${r + 1} = call $vty @llvm.x86.aesni.aesenc.$bits($vty %${t}_s_${i}_$r, $vty %${t}_k_$r)\n")
+        }
+    }
+    out.push("  %${t}_sp = getelementptr inbounds i8, ptr %src, i64 %${t}_off\n  %${t}_dp = getelementptr inbounds i8, ptr %dst, i64 %${t}_off\n")
+    // Load all source blocks before storing any output so exact in-place `dst == src` is safe.
+    for i in 0..regs {
+        out.push("  %${t}_f_$i = call $vty @llvm.x86.aesni.aesenclast.$bits($vty %${t}_s_${i}_$rounds, $vty %${t}_k_$rounds)\n")
+        out.push("  %${t}_sp_$i = getelementptr inbounds $vty, ptr %${t}_sp, i64 $i\n  %${t}_p_$i = load $vty, ptr %${t}_sp_$i, align 1\n")
+        out.push("  %${t}_o_$i = xor $vty %${t}_f_$i, %${t}_p_$i\n")
+    }
+    for i in 0..regs {
+        out.push("  %${t}_dp_$i = getelementptr inbounds $vty, ptr %${t}_dp, i64 $i\n  store $vty %${t}_o_$i, ptr %${t}_dp_$i, align 1\n")
+    }
+    let next = i32_vec(lanes * 4) { w => if (w & 3) == 3 { 16 } else { 0 } }
+    out.push("  %${t}_offn = add i64 %${t}_off, 256\n  %${t}_ctrn = add $wty %${t}_ctr, $next\n")
+    out.push("  %${t}_more = icmp ult i64 %${t}_offn, %len\n  br i1 %${t}_more, label %${t}_loop, label %done\n")
+}
+
+priv fn aes_ctr_vaes_ir(fn_sym: str, attr_grp: str, lanes: u64) -> str {
+    let wty = "<${lanes * 4} x i32>"
+    let to_le = i32_vec(16) { i => if i < 12 { i } else { 27 - i } }
+    let splat = i32_vec(lanes * 4) { w => w & 3 }
+    let first = i32_vec(lanes * 4) { w => if (w & 3) == 3 { w >> 2 } else { 0 } }
+    let out: str = ""
+    out.push("define internal fastcc void ${fn_sym}(ptr %dst, ptr noalias readonly %rk, i64 %rounds, <16 x i8> %base, ptr readonly %src, i64 %len) nofree nosync ${attr_grp} {\n")
+    out.push("entry:\n  %base_le = shufflevector <16 x i8> %base, <16 x i8> poison, <16 x i32> $to_le\n")
+    out.push("  %base_w = bitcast <16 x i8> %base_le to <4 x i32>\n  %base_v = shufflevector <4 x i32> %base_w, <4 x i32> poison, $wty $splat\n")
+    out.push("  %c0 = add $wty %base_v, $first\n  %is14 = icmp eq i64 %rounds, 14\n  br i1 %is14, label %u14_prep, label %u10_prep\n")
+    push_aes_ctr_vaes_loop(mut out, lanes, 10)
+    push_aes_ctr_vaes_loop(mut out, lanes, 14)
+    out.push("done:\n  ret void\n}\n")
+    out
+}
+
+/// Karatsuba GHASH over `%nblocks`, a nonzero multiple of 16. The accumulator joins the first
+/// block, whose products enter the XOR chain last to keep the loop-carried path short.
+priv fn ghash_pows_vaes_ir(fn_sym: str, attr_grp: str, lanes: u64) -> str {
+    let bits = lanes * 128
+    let regs = 16 / lanes
+    let q = lanes * 2
+    let vty = "<$q x i64>"
+    let bty = "<${lanes * 16} x i8>"
+    let swap = i32_vec(q) { i => i ^ 1 }
+    let bswap = i32_vec(lanes * 16) { i => i ^ 15 }
+    let out: str = ""
+    out.push("define internal fastcc void ${fn_sym}(ptr noalias %tag, ptr readonly %h_ptr, ptr readonly %blocks, i64 %nblocks) nofree nosync ${attr_grp} {\nentry:\n")
+    let lane_rev = i32_vec(q) { i => (lanes - 1 - (i >> 1)) * 2 + (i & 1) }
+    for i in 0..regs {
+        out.push("  %hp_$i = getelementptr inbounds <2 x i64>, ptr %h_ptr, i64 ${17 - (i + 1) * lanes}\n  %hr_$i = load $vty, ptr %hp_$i, align 1\n")
+        out.push("  %h_$i = shufflevector $vty %hr_$i, $vty poison, <$q x i32> $lane_rev\n")
+        out.push("  %hs_$i = shufflevector $vty %h_$i, $vty poison, <$q x i32> $swap\n  %hx_$i = xor $vty %h_$i, %hs_$i\n")
+    }
+    out.push("  %y_raw = load <2 x i64>, ptr %tag, align 1\n  %y0 = call fastcc <2 x i64> @__blood_ghash_bswap16(<2 x i64> %y_raw)\n  br label %loop\n")
+    out.push("loop:\n  %n = phi i64 [ 0, %entry ], [ %nn, %loop ]\n  %y = phi <2 x i64> [ %y0, %entry ], [ %yn, %loop ]\n  %bp = getelementptr inbounds <2 x i64>, ptr %blocks, i64 %n\n")
+    let widen = i32_vec(q) { i => if i < 2 { i } else { 2 } }
+    out.push("  %yv = shufflevector <2 x i64> %y, <2 x i64> zeroinitializer, <$q x i32> $widen\n")
+    for i in 0..regs {
+        let d = if i == 0 { "%dr_0" } else { "%d_$i" }
+        out.push("  %bp_$i = getelementptr inbounds $vty, ptr %bp, i64 $i\n  %b_$i = load $bty, ptr %bp_$i, align 1\n")
+        out.push("  %bs_$i = shufflevector $bty %b_$i, $bty poison, <${lanes * 16} x i32> $bswap\n  $d = bitcast $bty %bs_$i to $vty\n")
+        if i == 0 { out.push("  %d_0 = xor $vty %dr_0, %yv\n") }
+        out.push("  %ds_$i = shufflevector $vty %d_$i, $vty poison, <$q x i32> $swap\n  %dx_$i = xor $vty %d_$i, %ds_$i\n")
+        out.push("  %l_$i = call $vty @llvm.x86.pclmulqdq.$bits($vty %d_$i, $vty %h_$i, i8 0)\n")
+        out.push("  %u_$i = call $vty @llvm.x86.pclmulqdq.$bits($vty %d_$i, $vty %h_$i, i8 17)\n")
+        out.push("  %m_$i = call $vty @llvm.x86.pclmulqdq.$bits($vty %dx_$i, $vty %hx_$i, i8 0)\n")
+    }
+    for part in ["l", "u", "m"] {
+        let acc = "%${part}_${regs - 1}"
+        for k in 1..regs {
+            let i = regs - 1 - k
+            out.push("  %${part}x_$i = xor $vty $acc, %${part}_$i\n")
+            acc = "%${part}x_$i"
+        }
+        for l in 0..lanes {
+            out.push("  %${part}q_$l = shufflevector $vty $acc, $vty poison, <2 x i32> <i32 ${l * 2}, i32 ${l * 2 + 1}>\n")
+        }
+        let sum = "%${part}q_0"
+        for l in 1..lanes {
+            out.push("  %${part}f_$l = xor <2 x i64> $sum, %${part}q_$l\n")
+            sum = "%${part}f_$l"
+        }
+    }
+    let last = lanes - 1
+    out.push("  %mk = xor <2 x i64> %mf_$last, %lf_$last\n  %mid = xor <2 x i64> %mk, %uf_$last\n")
+    out.push("  %yn = call fastcc <2 x i64> @__blood_ghash_gred(<2 x i64> %lf_$last, <2 x i64> %mid, <2 x i64> %uf_$last)\n")
+    out.push("  %nn = add i64 %n, 16\n  %more = icmp ult i64 %nn, %nblocks\n  br i1 %more, label %loop, label %done\n")
+    out.push("done:\n  %yo = call fastcc <2 x i64> @__blood_ghash_bswap16(<2 x i64> %yn)\n  store <2 x i64> %yo, ptr %tag, align 1\n  ret void\n}\n")
+    out
+}
+
+/// One entry point and its bulk/remainder split. `try_ir` binds `%try`; `args` (bound by `load_ir`)
+/// precede the unit count in the bulk and wide calls; `rest_ir` runs `%rem` units from `%bulk` on.
+priv struct VaesDispatch {
+    priv fn_sym: view str, priv params: view str, priv args: view str, priv count_var: view str, priv unit: u64,
+    priv try_ir: view str, priv load_ir: view str, priv alloca_ir: view str, priv rest_ir: view str,
+    priv wide_sym: view str, priv narrow_sym: view str,
+}
+
+/// The entry point only compares and calls, so inlining it spares short inputs the probe's register
+/// saves.
+priv fn vaes_dispatch_ir(tier: X86VaesTier, s: VaesDispatch) -> str {
+    let out: str = "define internal fastcc void ${s.fn_sym}(${s.params}) alwaysinline #0 {\nentry:\n${s.try_ir}  br i1 %try, label %bulk, label %narrow\n"
+    out.push("bulk:\n${s.load_ir}  call fastcc void ${s.fn_sym}_bulk(${s.args}, i64 ${s.count_var})\n  ret void\n")
+    out.push("narrow:\n  call fastcc void ${s.narrow_sym}(${s.params})\n  ret void\n}\n")
+    out.push("define internal fastcc void ${s.fn_sym}_bulk(${s.args}, i64 ${s.count_var}) noinline #0 {\nentry:\n${s.alloca_ir}  %has = call fastcc i1 @__blood_has_vaes()\n  br i1 %has, label %wide, label %rest\n")
+    out.push("wide:\n  %n = and i64 ${s.count_var}, -${s.unit}\n")
+    if tier is .Zmm {
+        out.push("  %feat = call fastcc i32 @__blood_cpu_features()\n  %v4 = and i32 %feat, ${TARGET_FEATURE_AVX512_V4.to_u64()}\n  %no_zmm = icmp eq i32 %v4, 0\n")
+        out.push("  br i1 %no_zmm, label %ymm, label %zmm\nzmm:\n  call fastcc void ${s.wide_sym}512(${s.args}, i64 %n)\n  br label %split\n")
+    } else {
+        out.push("  br label %ymm\n")
+    }
+    out.push("ymm:\n  call fastcc void ${s.wide_sym}256(${s.args}, i64 %n)\n  br label %split\n")
+    out.push("split:\n  %none = icmp eq i64 %n, ${s.count_var}\n  br i1 %none, label %done, label %rest\n")
+    out.push("rest:\n  %bulk = phi i64 [ 0, %entry ], [ %n, %split ]\n  %rem = sub i64 ${s.count_var}, %bulk\n${s.rest_ir}  br label %done\ndone:\n  ret void\n}\n")
+    out
+}
+
+/// The counter block crosses the bulk call by value: passing its address would force short inputs to
+/// spill it piecewise and reload it whole, which defeats store forwarding.
+priv fn aes_ctr_x86_auto_ir(tier: X86VaesTier) -> str {
+    let rest = "  %w0 = bitcast <16 x i8> %base to <4 x i32>\n  %cbe = extractelement <4 x i32> %w0, i32 3\n  %c = call i32 @llvm.bswap.i32(i32 %cbe)\n"
+    rest.push("  %adv64 = lshr exact i64 %bulk, 4\n  %adv = trunc i64 %adv64 to i32\n  %cn = add i32 %c, %adv\n  %cnbe = call i32 @llvm.bswap.i32(i32 %cn)\n")
+    rest.push("  %w1 = insertelement <4 x i32> %w0, i32 %cnbe, i32 3\n  store <4 x i32> %w1, ptr %iv_rest, align 16\n")
+    rest.push("  %dr = getelementptr inbounds i8, ptr %dst, i64 %bulk\n  %sr = getelementptr inbounds i8, ptr %src, i64 %bulk\n")
+    rest.push("  call fastcc void @__blood_aes_ctr_x86(ptr %dr, ptr %rk, i64 %rounds, ptr %iv_rest, ptr %sr, i64 %rem)\n")
+    vaes_dispatch_ir(tier, VaesDispatch {
+        fn_sym: "@__blood_aes_ctr_x86_auto",
+        params: "ptr %dst, ptr %rk, i64 %rounds, ptr %iv, ptr %src, i64 %len",
+        args: "ptr %dst, ptr %rk, i64 %rounds, <16 x i8> %base, ptr %src",
+        count_var: "%len", unit: 256,
+        // AES-192 has no wide loop.
+        try_ir: "  %big = icmp uge i64 %len, 256\n  %not12 = icmp ne i64 %rounds, 12\n  %try = and i1 %big, %not12\n",
+        load_ir: "  %base = load <16 x i8>, ptr %iv, align 1\n",
+        alloca_ir: "  %iv_rest = alloca <4 x i32>, align 16\n", rest_ir: rest,
+        wide_sym: "@__blood_aes_ctr_vaes", narrow_sym: "@__blood_aes_ctr_x86",
+    })
+}
+
+priv fn ghash_pows_x86_auto_ir(tier: X86VaesTier) -> str {
+    vaes_dispatch_ir(tier, VaesDispatch {
+        fn_sym: "@__blood_ghash_pows_x86_auto",
+        params: "ptr %tag, ptr %h, ptr %blocks, i64 %nblocks",
+        args: "ptr %tag, ptr %h, ptr %blocks",
+        count_var: "%nblocks", unit: 16,
+        try_ir: "  %try = icmp uge i64 %nblocks, 16\n", load_ir: "", alloca_ir: "",
+        rest_ir: "  %br = getelementptr inbounds <2 x i64>, ptr %blocks, i64 %bulk\n  call fastcc void @__blood_ghash_pows_x86(ptr %tag, ptr %h, ptr %br, i64 %rem)\n",
+        wide_sym: "@__blood_ghash_pows_vaes", narrow_sym: "@__blood_ghash_pows_x86",
+    })
+}
+
+priv fn push_x86_vaes_common(tier: X86VaesTier, attrs: TargetCpuAttrs, mut traps: TrapSiteTable) {
+    traps.sites.push(target_feature_attr_row("#7", X86_VAES_FEATURES, attrs))
+    traps.sites.push(global_row("@__blood_cpuid_vaes", "@__blood_cpuid_vaes = internal global i8 0, align 1\n", true))
+    traps.allocs.push(text_def_row("@__blood_has_vaes", x86_has_vaes_ir(), true))
+    if tier is .Zmm {
+        let v4 = x86_target_feature_llvm_str(TARGET_FEATURE_AVX512_V4)
+        traps.sites.push(target_feature_attr_row("#8", "${X86_VAES_FEATURES},$v4", attrs))
+        push_x86_cpu_features_probe(mut traps)
+    }
+}
+
+/// Lane counts and attribute groups of the wide helpers `tier` emits.
+priv fn vaes_widths(tier: X86VaesTier) -> Vec<(u64, str)> {
+    match tier {
+        .Absent => []
+        .Ymm => [(2, "#7")]
+        .Zmm => [(2, "#7"), (4, "#8")]
+    }
+}
+
+/// Registers the wide AES-CTR helpers beside `@__blood_aes_ctr_x86` and answers the symbol to dispatch to.
+priv fn push_x86_vaes_ctr(tier: X86VaesTier, attrs: TargetCpuAttrs, mut traps: TrapSiteTable) -> str {
+    if tier is .Absent { return "@__blood_aes_ctr_x86" }
+    push_x86_vaes_common(tier, attrs, mut traps)
+    for (lanes, grp) in vaes_widths(tier) {
+        let bits = lanes * 128
+        let v = "<${lanes * 2} x i64>"
+        for op in ["aesenc", "aesenclast"] {
+            traps.sites.push(c_decl("llvm.x86.aesni.$op.$bits", "declare $v @llvm.x86.aesni.$op.$bits($v, $v) nounwind readnone"))
+        }
+        let sym = "@__blood_aes_ctr_vaes$bits"
+        traps.allocs.push(text_def_row(sym, aes_ctr_vaes_ir(sym, grp, lanes), true))
+    }
+    traps.allocs.push(text_def_row("@__blood_aes_ctr_x86_auto", aes_ctr_x86_auto_ir(tier), true))
+    "@__blood_aes_ctr_x86_auto"
+}
+
+/// Registers the wide GHASH helpers beside `@__blood_ghash_pows_x86` and answers the symbol to dispatch to.
+priv fn push_x86_vaes_ghash(tier: X86VaesTier, attrs: TargetCpuAttrs, mut traps: TrapSiteTable) -> str {
+    if tier is .Absent { return "@__blood_ghash_pows_x86" }
+    push_x86_vaes_common(tier, attrs, mut traps)
+    for (lanes, grp) in vaes_widths(tier) {
+        let bits = lanes * 128
+        let v = "<${lanes * 2} x i64>"
+        traps.sites.push(c_decl("llvm.x86.pclmulqdq.$bits", "declare $v @llvm.x86.pclmulqdq.$bits($v, $v, i8 immarg) nounwind readnone"))
+        let sym = "@__blood_ghash_pows_vaes$bits"
+        traps.allocs.push(text_def_row(sym, ghash_pows_vaes_ir(sym, grp, lanes), true))
+    }
+    traps.allocs.push(text_def_row("@__blood_ghash_pows_x86_auto", ghash_pows_x86_auto_ir(tier), true))
+    "@__blood_ghash_pows_x86_auto"
+}

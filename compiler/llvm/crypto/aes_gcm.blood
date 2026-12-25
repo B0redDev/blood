@@ -2,7 +2,8 @@
 /// and `BirOp.CryptoGhashBlocks` (`@intrinsic("try_crypto_ghash_blocks")`).
 ///
 /// Both are hardware-only, constant-time primitives returning `bool`:
-/// - `true` when executed in hardware (AES-NI / PCLMULQDQ on x86-64, ARMv8
+/// - `true` when executed in hardware (AES-NI / PCLMULQDQ on x86-64, with VAES /
+///   VPCLMULQDQ bulk loops from `aes_gcm_vaes.blood` where the CPU has them; ARMv8
 ///   AES / PMULL64 on AArch64), after writing `dst` / updating `tag`.
 /// - `false` without writing `dst` / `tag` when hardware support is absent
 ///   (including Wasm32 and non-crypto CPUs) or when target attributes disable
@@ -15,8 +16,8 @@
 /// - `try_crypto_aes_ctr_xor`: `rk` and `iv_ctr` must be disjoint from `dst` (both carry
 ///   `noalias readonly` on the helper; read-only pointers may alias each other). `src` and
 ///   `dst` must be disjoint (Blood's `mut`/`read` borrow guarantees this; exact `dst == src`
-///   also works because each 4-block load precedes its store, while partial forward overlap
-///   is unsupported). All slice descriptors must be initialized.
+///   also works because each iteration loads its blocks before storing any, while partial forward
+///   overlap is unsupported). All slice descriptors must be initialized.
 /// - `try_crypto_ghash_blocks`: `tag` must hold an initialized 16-byte accumulator disjoint
 ///   from `h` and `blocks` (`noalias` on the helper); only the `blocks.len / 16` complete
 ///   16-byte blocks are processed (trailing `blocks.len % 16` bytes are ignored, matching
@@ -24,13 +25,17 @@
 ///   raw SP 800-38D big-endian `H` in `h[0..16]` followed by the 16 Gueron-Kounavis reflected
 ///   powers `H^1..H^16` (`mulX_GHASH(bswap16(H^k))` as little-endian `<2 x i64>` lanes) in
 ///   `h[16..272]`, and lowering dispatches to `@__blood_ghash_pows_{arm,x86}` to load powers
-///   directly instead of recomputing them. Any other `h.len >= 16` reads only raw `h[0..16]`.
+///   directly instead of recomputing them. Any other `h.len >= 16` reads only raw `h[0..16]` (and
+///   stays on the 128-bit path).
 ///
 /// Attribute groups and deduplication:
 /// - x86-64 AES-NI appends `+aes` to inherited `TargetCpuAttrs` in `attributes #4` (via `target_feature_attr_row`)
 ///   and a cached `@__blood_has_aesni` probe (CPUID leaf 1 ECX bit 25).
 /// - x86-64 GHASH reuses `attributes #3` with `+pclmul` appended to inherited `TargetCpuAttrs`
 ///   and `@__blood_has_pclmul` from `probes.blood` / `crc32.blood`.
+/// - x86-64 builds with AVX2 also carry the VAES loops in `attributes #7` (YMM) and `#8` (ZMM, where
+///   `cpu_has` may probe AVX-512), behind the cached `@__blood_has_vaes` and `@__blood_cpu_features`
+///   probes, which check that the OS enabled the vector state.
 /// - AArch64 AES-CTR and GHASH both reuse `attributes #3` with `+aes` appended to inherited `TargetCpuAttrs`
 ///   (direct on `SimdIsa.NeonCrypto`; cached `getauxval(16)` `HWCAP_AES=8` /
 ///   `HWCAP_PMULL=16` on Linux; `IsProcessorFeaturePresent(30)` on Windows).
@@ -533,7 +538,8 @@ pub fn emit_crypto_aes_ctr_xor(mut out: str, mut fe: FnEmitter, c: FnCtx, m: Bir
         fe.traps.allocs.push(text_def_row("@__blood_has_aesni", x86_has_aesni_ir(), true))
         fe.traps.allocs.push(text_def_row("@__blood_aes_ctr_mk_x86", aes_make_ctr_ir("@__blood_aes_ctr_mk_x86", "#4"), true))
         fe.traps.allocs.push(text_def_row("@__blood_aes_ctr_x86", aes_ctr_x86_ir(), true))
-        fe.traps.allocs.push(text_def_row("@__blood_try_aes_ctr", aes_ctr_dispatch_ir("@__blood_has_aesni", "@__blood_aes_ctr_x86"), true))
+        let hw_sym = push_x86_vaes_ctr(x86_vaes_tier(c.target, c.simd_isa, c.target_attrs), c.target_attrs, mut fe.traps)
+        fe.traps.allocs.push(text_def_row("@__blood_try_aes_ctr", aes_ctr_dispatch_ir("@__blood_has_aesni", hw_sym), true))
         "@__blood_try_aes_ctr"
     } else if c.target is LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android {
         push_aes_arm_helpers(c.target_attrs, mut fe.traps)
@@ -587,7 +593,8 @@ pub fn emit_crypto_ghash_blocks(mut out: str, mut fe: FnEmitter, c: FnCtx, m: Bi
         push_x86_has_pclmul(mut fe.traps)
         fe.traps.allocs.push(text_def_row("@__blood_crc32_x86_clmul", crc32_x86_clmul_ir(), true))
         push_ghash_common_helpers("@__blood_ghash_x86", "@__blood_ghash_pows_x86", "@__blood_crc32_x86_clmul", false, mut fe.traps)
-        push_ghash_dispatch_pair("@__blood_has_pclmul", "@__blood_ghash_x86", "@__blood_ghash_pows_x86", mut fe.traps)
+        let pows_sym = push_x86_vaes_ghash(x86_vaes_tier(c.target, c.simd_isa, c.target_attrs), c.target_attrs, mut fe.traps)
+        push_ghash_dispatch_pair("@__blood_has_pclmul", "@__blood_ghash_x86", pows_sym, mut fe.traps)
         ("@__blood_try_ghash", "@__blood_try_ghash_pows", false)
     } else if c.target is LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android {
         push_ghash_arm_helpers(c.target_attrs, mut fe.traps)

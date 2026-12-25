@@ -8194,6 +8194,11 @@ test "x86-64 -mno-aes, -mno-sha, and -mno-pclmul propagate through emit_target_c
         let ir = cc_emit_all_crypto_ir(flags)?
         assert !ir.contains("attributes #4") && !ir.contains("@__blood_aes_ctr_") && !ir.contains("@__blood_try_aes_ctr") && !ir.contains("@__blood_has_aesni") && !ir.contains("@__blood_cpuid_aesni")
     }
+    for flag in ["-mno-vaes", "-mno-vpclmulqdq"] {
+        let ir = cc_emit_all_crypto_ir(["-march=x86-64-v3", flag.clone()])?
+        assert ir.contains("@__blood_aes_ctr_x86") && ir.contains("@__blood_ghash_pows_x86")
+        assert !ir.contains("attributes #7") && !ir.contains("attributes #8") && !ir.contains("@__blood_has_vaes")
+    }
     let v3_nopcl: Vec<str> = ["-march=x86-64-v3", "-mno-pclmul"]
     let pcl_cases: Vec<Vec<str>> = [v3_nopcl, cc_identity_flags(.Release, lx, "-mno-pclmul", .Off)]
     for flags in pcl_cases {
